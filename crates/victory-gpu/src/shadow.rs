@@ -698,7 +698,13 @@ impl SentRuns {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => {
+                *all = if memory_merge_v94() {
+                    merge_sorted_v94(std::mem::take(all), ranges)
+                } else {
+                    joined([std::mem::take(all), ranges].concat())
+                };
+            }
             None => self.0.push((number, ranges)),
         }
     }
@@ -959,6 +965,35 @@ mod overlapping_tests {
 
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if memory_merge_v94() {
+        ranges.sort();
+        return compact_ranges_v94(ranges);
+    }
+    if transfer_v4() {
+        ranges.sort();
+
+        if ranges.len() < 2 {
+            return ranges;
+        }
+
+        let mut used = 1usize;
+
+        for i in 1..ranges.len() {
+            let (from, to) = ranges[i];
+
+            if from <= ranges[used - 1].1 {
+                ranges[used - 1].1 =
+                    ranges[used - 1].1.max(to);
+            } else {
+                ranges[used] = (from, to);
+                used += 1;
+            }
+        }
+
+        ranges.truncate(used);
+        return ranges;
+    }
+
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
@@ -979,6 +1014,10 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// so a piece that held several ranges was hashed once for each.
 pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
+
+    if memory_merge_v94() {
+        return compact_pieces_v94(runs);
+    }
     let mut out: Vec<CardSpan> = Vec::new();
     for run in runs {
         match out.last_mut() {
@@ -1231,6 +1270,40 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
+fn transfer_outside_sorted(
+    from: usize,
+    to: usize,
+    skip: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = from;
+
+    let first =
+        skip.partition_point(|r| r.1 <= from);
+
+    for &(a, b) in &skip[first..] {
+        if a >= to {
+            break;
+        }
+
+        if b <= at {
+            continue;
+        }
+
+        if a > at {
+            out.push((at, a));
+        }
+
+        at = at.max(b);
+    }
+
+    if at < to {
+        out.push((at, to));
+    }
+
+    out
+}
+
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
     let mut out = Vec::new();
@@ -1884,6 +1957,130 @@ pub(crate) fn wide_line(frames: f64) {
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
+fn cpu_handoff() -> bool {
+    static ON: std::sync::OnceLock<bool> =
+        std::sync::OnceLock::new();
+
+    *ON.get_or_init(||
+        crate::switch::on("VICTORY_CPU_HANDOFF")
+    )
+}
+
+struct CpuCompletion {
+    remaining: AtomicUsize,
+    gate: Mutex<()>,
+    moved: std::sync::Condvar,
+}
+
+impl CpuCompletion {
+    fn new(n: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(n),
+            gate: Mutex::new(()),
+            moved: std::sync::Condvar::new(),
+        }
+    }
+
+    fn done(&self) {
+        if self.remaining.fetch_sub(
+            1, Ordering::AcqRel
+        ) == 1 {
+            let _gate = self.gate.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.moved.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        spin(|| self.remaining.load(Ordering::Acquire) == 0);
+
+        let mut gate = self.gate.lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        while self.remaining.load(Ordering::Acquire) != 0 {
+            gate = self.moved.wait(gate)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn wide_handoff(jobs: Vec<Job>) {
+    let workers = workers();
+    let _wide = crate::timeline::span(
+        "CPU handoff: shared work"
+    );
+    let began = std::time::Instant::now();
+
+    let total = jobs.len();
+    let mut jobs = jobs.into_iter();
+    let own = jobs.next().expect("nonempty");
+
+    let left = Arc::new(CpuCompletion::new(total));
+    let helpers = (total - 1).min(wide_threads());
+
+    {
+        let mut queue = workers.jobs.lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for job in jobs {
+            let left = left.clone();
+
+            workers.there.fetch_add(
+                1, Ordering::AcqRel
+            );
+
+            queue.push_back(Box::new(move || {
+                job();
+                left.done();
+            }));
+        }
+    }
+
+    if helpers >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        for _ in 0..helpers {
+            workers.more.notify_one();
+        }
+    }
+
+    own();
+    left.done();
+
+    while left.remaining.load(Ordering::Acquire) != 0 {
+        let job = workers.jobs.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+
+        match job {
+            Some(job) => {
+                workers.there.fetch_sub(
+                    1, Ordering::AcqRel
+                );
+                job();
+            }
+            None => break,
+        }
+    }
+
+    let worked = began.elapsed();
+
+    left.wait();
+
+    let waited = began.elapsed()
+        .saturating_sub(worked);
+
+    WIDE[0].fetch_add(1, Ordering::Relaxed);
+    WIDE[1].fetch_add(
+        worked.as_nanos() as u64,
+        Ordering::Relaxed
+    );
+    WIDE[2].fetch_add(
+        waited.as_nanos() as u64,
+        Ordering::Relaxed
+    );
+}
+
 fn wide(jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
@@ -1891,6 +2088,11 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    if cpu_handoff() {
+        wide_handoff(jobs);
+        return;
+    }
+
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
     // Split in two for [`WIDE`]: what this thread did itself, and what it
@@ -1956,19 +2158,52 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    static CPU_V15: std::sync::OnceLock<bool> =
+        std::sync::OnceLock::new();
+
+    let v15 = *CPU_V15.get_or_init(|| {
+        std::env::var_os("VICTORY_CPU_V15")
+            .is_some_and(|v| v == "1")
+    });
+
+    if v15 && n <= 1 {
+        if n == 1 {
+            work(0);
+        }
+        return;
+    }
+
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    static BATCH: std::sync::OnceLock<usize> =
+        std::sync::OnceLock::new();
+
+    let batch = *BATCH.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 16)
+    });
+
+    let batch = if n < 128 { 1 } else { batch };
+    let threads = if v15 {
+        (wide_threads() + 1).min(n.div_ceil(batch))
+    } else {
+        (wide_threads() + 1).min(n)
+    };
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let i = next.fetch_add(batch, Ordering::Relaxed);
                     if i >= n {
                         break;
                     }
-                    work(i);
+                    for j in i..i.saturating_add(batch).min(n) {
+                        work(j);
+                    }
                 }
             }) as Job
         })
@@ -2555,7 +2790,106 @@ pub(crate) fn merged_stats() -> [u64; 5] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn transfer_v4() -> bool {
+    static ON: std::sync::OnceLock<bool> =
+        std::sync::OnceLock::new();
+
+    *ON.get_or_init(||
+        crate::switch::on("VICTORY_TRANSFER_V4")
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transfer_changed_avx2(
+    now: &[u8],
+    was: &[u8],
+) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+
+    let n = now.len().min(was.len());
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+
+    let mut push = |from: usize, len: usize| {
+        match runs.last_mut() {
+            Some((a, size))
+                if *a + *size == from =>
+            {
+                *size += len;
+            }
+            _ => runs.push((from, len)),
+        }
+    };
+
+    let mut i = 0usize;
+
+    while i + 32 <= n {
+        let same = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(
+                    now.as_ptr().add(i).cast()
+                ),
+                _mm256_loadu_si256(
+                    was.as_ptr().add(i).cast()
+                )
+            )
+        };
+
+        let mut differ =
+            !(_mm256_movemask_epi8(same) as u32);
+
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count =
+                (differ >> first).trailing_ones();
+
+            push(
+                i + first as usize,
+                count as usize
+            );
+
+            let end = first + count;
+
+            if end == 32 {
+                break;
+            }
+
+            differ &= u32::MAX << end;
+        }
+
+        i += 32;
+    }
+
+    while i < n {
+        if now[i] != was[i] {
+            push(i, 1);
+        }
+        i += 1;
+    }
+
+    runs
+}
+
+fn changed_runs(
+    now: &[u8],
+    was: &[u8],
+) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if transfer_v4()
+        && now.len().min(was.len()) >= 128
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: AVX2 detected; each vector load is
+        // within both slices.
+        return unsafe {
+            transfer_changed_avx2(now, was)
+        };
+    }
+
+    changed_runs_original(now, was)
+}
+
+fn changed_runs_original(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -5496,13 +5830,41 @@ impl Shadow {
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        let fast = transfer_v4();
+
+        let skip = if fast {
+            joined(
+                skip.into_iter()
+                    .filter(|r| r.0 < r.1)
+                    .collect()
+            )
+        } else {
+            skip
+        };
+
         let mut put = 0;
+
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+
+            let outside_parts = if fast {
+                transfer_outside_sorted(lo, hi, &skip)
+            } else {
+                let near: Vec<(usize, usize)> =
+                    skip.iter()
+                        .copied()
+                        .filter(|&(a, b)| a < hi && b > lo)
+                        .collect();
+
+                outside(lo, hi, near)
+            };
+
+            let parts: Vec<(usize, usize)> =
+                outside_parts.into_iter()
+                    .map(|(a, b)| (a - lo, b - lo))
+                    .collect();
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
@@ -6756,4 +7118,440 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+
+#[cfg(test)]
+mod cpu_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_handoff_completion_is_exact() {
+        for n in [2usize, 3, 8, 17, 64, 128] {
+            let hits: Arc<Vec<AtomicUsize>> = Arc::new(
+                (0..n).map(|_| AtomicUsize::new(0)).collect()
+            );
+
+            let jobs: Vec<Job> = (0..n)
+                .map(|i| {
+                    let hits = hits.clone();
+
+                    Box::new(move || {
+                        hits[i].fetch_add(
+                            1, Ordering::Relaxed
+                        );
+                    }) as Job
+                })
+                .collect();
+
+            wide_handoff(jobs);
+
+            for hit in hits.iter() {
+                assert_eq!(
+                    hit.load(Ordering::Acquire), 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_handoff_concurrent_completion() {
+        for _ in 0..16 {
+            let left = Arc::new(CpuCompletion::new(8));
+
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    let left = left.clone();
+
+                    scope.spawn(move || {
+                        left.done();
+                    });
+                }
+
+                left.wait();
+
+                assert_eq!(
+                    left.remaining.load(Ordering::Acquire),
+                    0
+                );
+            });
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod transfer_v4_tests {
+    use super::*;
+
+    #[test]
+    fn avx2_dirty_bytes_are_exact() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                return;
+            }
+
+            let mut seed = 0x123456789abcdefu64;
+
+            for n in 0..1024usize {
+                let mut a = vec![0u8; n];
+                let mut b = vec![0u8; n];
+
+                for i in 0..n {
+                    seed = seed.wrapping_mul(
+                        6364136223846793005
+                    ).wrapping_add(1);
+
+                    a[i] = (seed >> 32) as u8;
+                    b[i] = a[i];
+
+                    if seed % 7 < 3 {
+                        b[i] ^= 0xff;
+                    }
+                }
+
+                let expected =
+                    changed_runs_original(&a, &b);
+
+                let actual = unsafe {
+                    transfer_changed_avx2(&a, &b)
+                };
+
+                assert_eq!(actual, expected, "length {n}");
+            }
+
+            for n in [31usize, 32, 33, 63, 64, 65, 4096] {
+                let a = vec![0u8; n];
+                let b = vec![255u8; n];
+
+                assert_eq!(
+                    unsafe {
+                        transfer_changed_avx2(&a, &b)
+                    },
+                    vec![(0, n)]
+                );
+
+                assert!(
+                    unsafe {
+                        transfer_changed_avx2(&a, &a)
+                    }.is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_readback_matches_original() {
+        let mut seed = 0x93658b51u64;
+
+        for n in 0..512usize {
+            let mut ranges = Vec::new();
+
+            for _ in 0..n {
+                seed = seed.wrapping_mul(
+                    6364136223846793005
+                ).wrapping_add(1);
+
+                let from =
+                    ((seed >> 32) as usize) % 8192;
+
+                let len =
+                    ((seed >> 16) as usize) % 256 + 1;
+
+                ranges.push((from, from + len));
+            }
+
+            let merged = joined(ranges.clone());
+
+            for lo in (0..8192).step_by(127) {
+                let hi = lo + 193;
+
+                let expected =
+                    outside(lo, hi, ranges.clone());
+
+                let actual =
+                    transfer_outside_sorted(
+                        lo, hi, &merged
+                    );
+
+                assert_eq!(
+                    actual, expected,
+                    "range {lo}..{hi}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn joined_ranges_preserve_exact_coverage() {
+        let mut seed = 0x87236236u64;
+
+        for n in 0..512usize {
+            let mut ranges = Vec::new();
+
+            for _ in 0..n {
+                seed = seed.wrapping_mul(
+                    6364136223846793005
+                ).wrapping_add(1);
+
+                let from =
+                    ((seed >> 32) as usize) % 4096;
+
+                let len =
+                    ((seed >> 16) as usize) % 64 + 1;
+
+                ranges.push((from, from + len));
+            }
+
+            let mut expected = vec![false; 4160];
+
+            for &(a, b) in &ranges {
+                expected[a..b].fill(true);
+            }
+
+            let result = joined(ranges);
+            let mut actual = vec![false; 4160];
+
+            for &(a, b) in &result {
+                actual[a..b].fill(true);
+            }
+
+            assert_eq!(actual, expected);
+
+            assert!(
+                result.windows(2)
+                    .all(|w| w[0].1 < w[1].0)
+            );
+        }
+    }
+}
+
+
+fn memory_merge_v94() -> bool {
+    static ON: std::sync::OnceLock<bool> =
+        std::sync::OnceLock::new();
+
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_MEMORY_MERGE_V94")
+            .is_some_and(|v| v == "1")
+    })
+}
+
+fn compact_ranges_v94(
+    mut ranges: Vec<(usize, usize)>
+) -> Vec<(usize, usize)> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
+
+    let mut used = 1usize;
+
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+
+        if from <= ranges[used - 1].1 {
+            ranges[used - 1].1 =
+                ranges[used - 1].1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
+        }
+    }
+
+    ranges.truncate(used);
+    ranges
+}
+
+fn merge_sorted_v94(
+    mut a: Vec<(usize, usize)>,
+    mut b: Vec<(usize, usize)>
+) -> Vec<(usize, usize)> {
+    if a.is_empty() {
+        return b;
+    }
+
+    if b.is_empty() {
+        return a;
+    }
+
+    // Noninterleaved inputs can reuse an existing allocation.
+    if a[a.len() - 1].1 <= b[0].0 {
+        a.append(&mut b);
+        return compact_ranges_v94(a);
+    }
+
+    if b[b.len() - 1].1 <= a[0].0 {
+        b.append(&mut a);
+        return compact_ranges_v94(b);
+    }
+
+    let mut out: Vec<(usize, usize)> =
+        Vec::with_capacity(a.len() + b.len());
+
+    let (mut i, mut j) = (0usize, 0usize);
+
+    while i < a.len() || j < b.len() {
+        let next = if j == b.len()
+            || (i < a.len() && a[i] <= b[j])
+        {
+            let r = a[i];
+            i += 1;
+            r
+        } else {
+            let r = b[j];
+            j += 1;
+            r
+        };
+
+        match out.last_mut() {
+            Some(last) if next.0 <= last.1 => {
+                last.1 = last.1.max(next.1);
+            }
+            _ => out.push(next),
+        }
+    }
+
+    out
+}
+
+fn compact_pieces_v94(
+    mut runs: Vec<CardSpan>
+) -> Vec<CardSpan> {
+    if runs.len() < 2 {
+        return runs;
+    }
+
+    let mut used = 1usize;
+
+    for i in 1..runs.len() {
+        let run = runs[i];
+        let last = &mut runs[used - 1];
+
+        if run.first <= last.first + last.pieces {
+            last.pieces = last.pieces.max(
+                run.first + run.pieces - last.first
+            );
+            last.to = last.to.max(run.to);
+        } else {
+            runs[used] = run;
+            used += 1;
+        }
+    }
+
+    runs.truncate(used);
+    runs
+}
+
+#[cfg(test)]
+mod memory_merge_v94_tests {
+    use super::*;
+
+    fn reference(
+        mut ranges: Vec<(usize, usize)>
+    ) -> Vec<(usize, usize)> {
+        ranges.sort();
+
+        let mut out: Vec<(usize, usize)> = Vec::new();
+
+        for (from, to) in ranges {
+            match out.last_mut() {
+                Some(last) if from <= last.1 => {
+                    last.1 = last.1.max(to);
+                }
+                _ => out.push((from, to)),
+            }
+        }
+
+        out
+    }
+
+    #[test]
+    fn ranges_match_original() {
+        let mut seed = 123456789u64;
+
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005)
+                .wrapping_add(1);
+            (seed >> 32) as usize
+        };
+
+        for _ in 0..10000 {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+
+            for _ in 0..(next() % 128) {
+                let start = next() % 16384;
+                a.push((start, start + 1 + next() % 512));
+            }
+
+            for _ in 0..(next() % 128) {
+                let start = next() % 16384;
+                b.push((start, start + 1 + next() % 512));
+            }
+
+            let expected = reference(
+                [a.clone(), b.clone()].concat()
+            );
+
+            assert_eq!(
+                merge_sorted_v94(
+                    reference(a.clone()),
+                    reference(b.clone())
+                ),
+                expected
+            );
+
+            let mut all = [a, b].concat();
+            all.sort();
+
+            assert_eq!(compact_ranges_v94(all), expected);
+        }
+    }
+
+    #[test]
+    fn pieces_match_original() {
+        let mut seed = 123456789u64;
+
+        for _ in 0..5000 {
+            let mut runs = Vec::new();
+
+            for _ in 0..64 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1);
+
+                let first = ((seed >> 32) % 256) as u32;
+                let pieces = (seed % 16 + 1) as u32;
+
+                runs.push(CardSpan {
+                    from: first * 65536,
+                    to: (first + pieces) * 65536,
+                    first,
+                    pieces,
+                    skew: 0,
+                });
+            }
+
+            runs.sort_unstable_by_key(|r| r.first);
+
+            let mut expected: Vec<CardSpan> = Vec::new();
+
+            for run in runs.iter().copied() {
+                match expected.last_mut() {
+                    Some(last)
+                        if run.first <= last.first + last.pieces =>
+                    {
+                        last.pieces = last.pieces.max(
+                            run.first + run.pieces - last.first
+                        );
+                        last.to = last.to.max(run.to);
+                    }
+                    _ => expected.push(run),
+                }
+            }
+
+            assert_eq!(compact_pieces_v94(runs), expected);
+        }
+    }
 }

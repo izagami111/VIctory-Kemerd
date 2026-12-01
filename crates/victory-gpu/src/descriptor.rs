@@ -456,14 +456,27 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
+        let records_a_job = if adaptive_v11() {
+            adaptive_jobs_v11(
+                before.len(), records_a_job, SYNC_AT_A_TIME
+            )
+        } else {
+            records_a_job
+        };
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+            let mut local_tabled = 0u64;
+
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
+                    local_tabled += 1;
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
+            }
+
+            if local_tabled != 0 {
+                of_tables.fetch_add(local_tabled, Relaxed);
             }
         });
         let of_tables = of_tables.into_inner();
@@ -487,6 +500,13 @@ pub(crate) fn sync_heaps() {
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
+        let pages_a_job = if adaptive_v11() {
+            adaptive_jobs_v11(
+                parts.len(), pages_a_job, SYNC_PAGES
+            )
+        } else {
+            pages_a_job
+        };
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
@@ -610,6 +630,13 @@ pub(crate) fn sync_heaps() {
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
+        let records_a_job = if adaptive_v11() {
+            adaptive_jobs_v11(
+                make.len(), records_a_job, SYNC_AT_A_TIME
+            )
+        } else {
+            records_a_job
+        };
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
                 host.mirror(index, start + u64::from(index) * step, false);
@@ -721,6 +748,63 @@ fn sync_jobs() -> (usize, usize) {
     }
 }
 
+#[cfg(windows)]
+fn adaptive_v11() -> bool {
+    static ON: std::sync::OnceLock<bool> =
+        std::sync::OnceLock::new();
+
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_ADAPTIVE_V11")
+            .is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(windows)]
+fn adaptive_jobs_v11(
+    items: usize,
+    minimum: usize,
+    maximum: usize,
+) -> usize {
+    // Aim for approximately twelve jobs in a busy round.
+    // Never exceed the original coarse-job limits.
+    items.div_ceil(12).clamp(minimum, maximum)
+}
+
+#[cfg(all(test, windows))]
+mod adaptive_v11_tests {
+    use super::adaptive_jobs_v11;
+
+    #[test]
+    fn adaptive_jobs_cover_all_items() {
+        for (minimum, maximum) in [(2, 8), (64, 256)] {
+            for count in 0usize..4096 {
+                let job =
+                    adaptive_jobs_v11(count, minimum, maximum);
+
+                assert!(job >= minimum);
+                assert!(job <= maximum);
+
+                let mut visited = 0usize;
+                for n in 0..count.div_ceil(job) {
+                    let from = n * job;
+                    let to = (from + job).min(count);
+                    assert_eq!(from, visited);
+                    visited = to;
+                }
+                assert_eq!(visited, count);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_jobs_keep_small_workloads_fine() {
+        assert_eq!(adaptive_jobs_v11(0, 2, 8), 2);
+        assert_eq!(adaptive_jobs_v11(12, 2, 8), 2);
+        assert_eq!(adaptive_jobs_v11(48, 2, 8), 4);
+        assert_eq!(adaptive_jobs_v11(96, 2, 8), 8);
+        assert_eq!(adaptive_jobs_v11(1000, 2, 8), 8);
+    }
+}
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
 /// not the one last seen and was mirrored, the microseconds it took; then

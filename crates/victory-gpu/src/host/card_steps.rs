@@ -218,6 +218,17 @@ const BETWEEN: u64 = 4 << 20;
 /// The most steps of a submission done this way.
 const MOST: usize = 12288;
 
+fn card_step_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_CARD_STEP_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(MOST)
+            .clamp(MOST, 24576)
+    })
+}
+
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
 #[derive(Clone)]
@@ -341,6 +352,11 @@ pub(super) enum Does {
     Run,
 }
 
+fn card_plan_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_PLAN_FAST"))
+}
+
 fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
@@ -373,13 +389,272 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// Steps of a level are done together, every read before every write; a
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
+fn fill_only_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FILL_ONLY_FAST"))
+}
+
+fn plan_fill_only(
+    does: &[Does],
+) -> Option<Vec<(usize, u32)>> {
+    let mut out = Vec::new();
+
+    for (i, d) in does.iter().enumerate() {
+        match *d {
+            Does::Copy { .. }
+            | Does::Placed { .. }
+            | Does::Run
+            | Does::Read { asked: true, .. }
+            | Does::Fill { asked: true, to: false, .. } => {
+                return None;
+            }
+
+            Does::Fill { asked: true, to: true, .. } => {
+                out.push((i, 0));
+            }
+
+            _ => {}
+        }
+    }
+
+    if out.len() > card_step_limit() {
+        return None;
+    }
+
+    Some(out)
+}
+
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+    if fill_only_fast() {
+        if let Some(out) = plan_fill_only(does) {
+            return Ok(out);
+        }
+    }
+
+    plan_original(does, stage, by_order, behind)
+}
+
+fn plan_v7() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(||
+        crate::switch::on("VICTORY_PLAN_V7")
+    )
+}
+
+// No ordinary copies: only read-only fills can be selected.
+// Preserve placed-copy dependency and refusal semantics.
+fn plan_read_only(
+    does: &[Does],
+    by_order: bool,
+    behind: &mut Option<(usize, usize)>,
+) -> Option<Result<Vec<(usize, u32)>, &'static str>> {
+    if does.iter().any(|d| matches!(d, Does::Copy { .. })) {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let mut ranges = Vec::new();
+    let mut placed = Vec::new();
+    let mut invalid_fill = false;
+
+    for (i, d) in does.iter().enumerate() {
+        match *d {
+            Does::Run => {
+                return Some(Err("a step of ours runs"));
+            }
+            Does::Read { asked: true, .. } => {
+                return Some(Err("a texture reads it"));
+            }
+            Does::Fill {
+                asked: true, to: false, ..
+            } => {
+                invalid_fill = true;
+            }
+            Does::Fill {
+                src, len, asked: true, to: true
+            } => {
+                // Unusual or empty ranges use the general planner.
+                if src == 0 || len == 0 ||
+                    src.checked_add(len).is_none()
+                {
+                    return None;
+                }
+
+                out.push((i, 0));
+                ranges.push((src, src + len));
+            }
+            Does::Placed { dst, len, .. } => {
+                if len == 0 || dst.checked_add(len).is_none() {
+                    return None;
+                }
+                placed.push((i, dst, dst + len));
+            }
+            _ => {}
+        }
+    }
+
+    if invalid_fill {
+        return Some(Err(
+            "a fill of memory the card cannot be given the bytes of"
+        ));
+    }
+
+    if out.len() > card_step_limit() {
+        return Some(Err("too many steps depend on it"));
+    }
+
+    let mut read = Vec::new();
+    join_ranges(&mut read, ranges);
+
+    for (p, from, to) in placed {
+        if !touched(&read, (from, to)) {
+            continue;
+        }
+
+        let found = out.iter()
+            .filter(|&&(i, _)| i > p)
+            .find_map(|&(i, _)| {
+                if let Does::Fill { src, len, .. } = does[i] {
+                    if meet((src, src + len), (from, to)) {
+                        return Some(i);
+                    }
+                }
+                None
+            });
+
+        *behind = found.map(|i| (p, i));
+
+        if !by_order || found.is_some() {
+            return Some(Err(BEHIND_PLACED));
+        }
+    }
+
+    Some(Ok(out))
+}
+
+fn plan_read_only_v16(
+    does: &[Does],
+    by_order: bool,
+    behind: &mut Option<(usize, usize)>,
+) -> Option<Result<Vec<(usize, u32)>, &'static str>> {
+    if does.iter().any(|d| matches!(d, Does::Copy { .. })) {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let mut placed = Vec::new();
+    let mut invalid_fill = false;
+
+    for (i, d) in does.iter().enumerate() {
+        match *d {
+            Does::Run => {
+                return Some(Err("a step of ours runs"));
+            }
+            Does::Read { asked: true, .. } => {
+                return Some(Err("a texture reads it"));
+            }
+            Does::Fill {
+                asked: true, to: false, ..
+            } => {
+                invalid_fill = true;
+            }
+            Does::Fill {
+                src, len, asked: true, to: true
+            } => {
+                // Unusual or empty ranges use the general planner.
+                if src == 0 || len == 0 ||
+                    src.checked_add(len).is_none()
+                {
+                    return None;
+                }
+
+                out.push((i, 0));
+            }
+            Does::Placed { dst, len, .. } => {
+                if len == 0 || dst.checked_add(len).is_none() {
+                    return None;
+                }
+                placed.push((i, dst, dst + len));
+            }
+            _ => {}
+        }
+    }
+
+    if invalid_fill {
+        return Some(Err(
+            "a fill of memory the card cannot be given the bytes of"
+        ));
+    }
+
+    if out.len() > card_step_limit() {
+        return Some(Err("too many steps depend on it"));
+    }
+
+    // No placed destination can conflict: no range union is needed.
+    // All selected operations are read-only fills.
+    if placed.is_empty() {
+        return Some(Ok(out));
+    }
+
+    let mut read = Vec::new();
+    join_ranges(&mut read, out.iter().map(|&(i, _)| {
+        match does[i] {
+            Does::Fill { src, len, .. } => (src, src + len),
+            _ => unreachable!("only fills are selected"),
+        }
+    }));
+
+    for (p, from, to) in placed {
+        if !touched(&read, (from, to)) {
+            continue;
+        }
+
+        let found = out.iter()
+            .filter(|&&(i, _)| i > p)
+            .find_map(|&(i, _)| {
+                if let Does::Fill { src, len, .. } = does[i] {
+                    if meet((src, src + len), (from, to)) {
+                        return Some(i);
+                    }
+                }
+                None
+            });
+
+        *behind = found.map(|i| (p, i));
+
+        if !by_order || found.is_some() {
+            return Some(Err(BEHIND_PLACED));
+        }
+    }
+
+    Some(Ok(out))
+}
+
+fn plan_original(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+    if plan_v7() {
+        static V16: OnceLock<bool> = OnceLock::new();
+        let optimized = *V16.get_or_init(|| crate::switch::on("VICTORY_PLAN_V16"));
+        let result = if optimized {
+            plan_read_only_v16(does, by_order, behind)
+        } else {
+            plan_read_only(does, by_order, behind)
+        };
+        if let Some(result) = result {
+            return result;
+        }
+    }
+
+    plan_general(does, stage, by_order, behind)
+}
+
+fn plan_general(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
@@ -397,6 +672,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
             taken[i] = true;
+            taken_count += 1;
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
@@ -409,7 +685,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if (if card_plan_fast() { taken_count } else { taken.iter().filter(|t| **t).count() }) > card_step_limit() {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -477,16 +753,27 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
+        let mut check = |k: usize| {
             let (j, at): (usize, u32) = out[k];
             let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
+                return;
             };
             if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
                 level = at + 1;
             }
+        };
+
+        if card_plan_fast() {
+            if writes {
+                for k in 0..out.len() { check(k); }
+            } else {
+                for &k in &copies { check(k); }
+            }
+        } else {
+            let ahead: Box<dyn Iterator<Item = usize>> =
+                if writes { Box::new(0..out.len()) }
+                else { Box::new(copies.iter().copied()) };
+            for k in ahead { check(k); }
         }
         if writes {
             copies.push(out.len());
@@ -665,6 +952,54 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
+fn batch_fill_lookup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BATCH_FILL_LOOKUP"))
+}
+
+fn batch_fill_destinations(
+    runs: &[&HostList],
+    steps: &[(usize, usize)],
+    does: &[Does],
+    chosen: &[(usize, u32)],
+) -> Vec<Option<FillTo>> {
+    let mut out: Vec<Option<FillTo>> =
+        (0..chosen.len()).map(|_| None).collect();
+
+    let mut first = 0;
+    while first < chosen.len() {
+        let address = steps[chosen[first].0].0;
+        let mut end = first + 1;
+
+        while end < chosen.len()
+            && steps[chosen[end].0].0 == address
+        {
+            end += 1;
+        }
+
+        if let Some(list) = runs.iter().find(|l|
+            std::ptr::from_ref::<HostList>(l) as usize == address)
+        {
+            let deferred = list.deferred();
+
+            for k in first..end {
+                let i = chosen[k].0;
+                if matches!(does[i], Does::Fill { .. }) {
+                    if let Some(Step::Fill(_, _, _, to)) =
+                        deferred.copies.get(steps[i].1)
+                    {
+                        out[k] = to.clone();
+                    }
+                }
+            }
+        }
+
+        first = end;
+    }
+
+    out
+}
+
 fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
     match list.deferred().copies.get(step.1)? {
@@ -709,10 +1044,25 @@ fn record(
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
+    static FAST: OnceLock<bool> = OnceLock::new();
+    let fast = *FAST.get_or_init(||
+        crate::switch::on("VICTORY_RESOURCE_DEDUP")
+    );
+
     for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
-        for &(buffer, ..) in all {
-            if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
-                list.push(buffer);
+        if fast && all.len() >= 128 {
+            let mut seen = std::collections::HashSet::new();
+
+            for &(buffer, ..) in all {
+                if seen.insert(buffer.as_raw() as usize) {
+                    list.push(buffer);
+                }
+            }
+        } else {
+            for &(buffer, ..) in all {
+                if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+                    list.push(buffer);
+                }
             }
         }
     }
@@ -777,7 +1127,7 @@ static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::Ato
 /// line says what keeps the card from taking the steps (a test keeps this
 /// list and the places that refuse in step). The last place of [`WHY`] is
 /// for a reason that is not listed.
-const REASONS: [&str; 20] = [
+const REASONS: [&str; 21] = [
     "a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)",
     "a fill of memory the card cannot be given the bytes of",
     "a step of ours runs",
@@ -785,6 +1135,7 @@ const REASONS: [&str; 20] = [
     "a copy onto itself",
     "too many steps depend on it",
     BEHIND_PLACED,
+    PLACED_READER,
     "a texture or expanded vertices read what it writes",
     "a fill of memory the card cannot be given the bytes of reads what it writes",
     "a read-back or a value behind a flight is written there",
@@ -912,8 +1263,14 @@ impl Host {
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
+        let mut destinations = if batch_fill_lookup() {
+            Some(batch_fill_destinations(runs, &steps, &does, &chosen))
+        } else {
+            None
+        };
+
         let mut end = 0u64;
-        for &(i, level) in &chosen {
+        for (chosen_index, &(i, level)) in chosen.iter().enumerate() {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
             };
@@ -967,7 +1324,11 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match if let Some(ref mut batched) = destinations {
+                    batched[chosen_index].take()
+                } else {
+                    fill_to(runs, steps[i])
+                } {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -1039,16 +1400,38 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
+        if card_plan_fast() {
+            let mut slots: Vec<Vec<(usize, u32, u64, u32)>> =
+                (0..parts).map(|_| Vec::new()).collect();
+
             for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                if let To::Slot(heap, index) = &op.to {
+                    let part = *index as usize / 4 % parts;
+                    slots[part].push((*heap, *index, op.at, op.len as u32));
                 }
             }
-        });
+
+            crate::land::each_under(parts, &|part| {
+                for &(heap, index, at, len) in &slots[part] {
+                    crate::descriptor::constant_slot(
+                        heap, index, &own.between, gpu + at, len
+                    );
+                }
+            });
+        } else {
+            crate::land::each_under(parts, &|part| {
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to
+                        && *index as usize / 4 % parts == part
+                    {
+                        crate::descriptor::constant_slot(
+                            *heap, *index, &own.between,
+                            gpu + op.at, op.len as u32
+                        );
+                    }
+                }
+            });
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1153,6 +1536,86 @@ pub(super) fn log(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn combined_fill_fast_equivalence() {
+        for n in 0..256usize {
+            let does: Vec<Does> = (0..n)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        Does::Refresh {
+                            shadow: 1,
+                            from: i * 32,
+                            to: i * 32 + 64,
+                        }
+                    } else {
+                        fill(i * 32, 64, i % 3 != 0)
+                    }
+                })
+                .collect();
+
+            let expected =
+                plan_original(&does, 2, true, &mut None).unwrap();
+
+            assert_eq!(plan_fill_only(&does), Some(expected));
+        }
+
+        assert!(plan_fill_only(&[
+            copy(100, 200, 16, true)
+        ]).is_none());
+
+        assert!(plan_fill_only(&[
+            Does::Run
+        ]).is_none());
+
+        assert!(plan_fill_only(&[
+            Does::Placed { dst: 100, src: 200, len: 16 }
+        ]).is_none());
+
+        assert!(plan_fill_only(&[
+            Does::Fill {
+                src: 100,
+                len: 16,
+                asked: true,
+                to: false,
+            }
+        ]).is_none());
+    }
+
+    #[test]
+    fn combined_range_merge_equivalence() {
+        let mut seed = 123456789u64;
+
+        for n in 0..512usize {
+            let mut ranges = Vec::new();
+
+            for _ in 0..n {
+                seed = seed.wrapping_mul(6364136223846793005)
+                    .wrapping_add(1);
+                let from = ((seed >> 32) as usize) % 8192;
+                let len = ((seed >> 16) as usize) % 128 + 1;
+                ranges.push((from, from + len));
+            }
+
+            ranges.sort_unstable();
+
+            let mut expected: Vec<(usize, usize)> = Vec::new();
+
+            for &(from, to) in &ranges {
+                match expected.last_mut() {
+                    Some(last) if from <= last.1 => {
+                        last.1 = last.1.max(to);
+                    }
+                    _ => expected.push((from, to)),
+                }
+            }
+
+            super::super::join_ranges_in_place(&mut ranges);
+
+            assert_eq!(ranges, expected);
+        }
+    }
+
     use super::*;
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
@@ -1206,7 +1669,9 @@ mod tests {
                 assert!(REASONS.contains(&text), "not in REASONS: {text}");
             }
         }
-        assert!(found >= REASONS.len() - 1, "{found}");
+        assert!(found >= REASONS.len() - 2, "{found}");
+        assert!(REASONS.contains(&PLACED_READER));
+        assert!(code.contains("Err(PLACED_READER)"));
         assert!(REASONS.contains(&BEHIND_PLACED));
         let (first, last) = (WHY[0].load(Ordering::Relaxed), WHY[REASONS.len()].load(Ordering::Relaxed));
         count_refusal(REASONS[0]);
@@ -1624,5 +2089,137 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+}
+
+
+#[cfg(test)]
+mod plan_v7_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_matches_general() {
+        let variants = [
+            Does::Fill {
+                src: 4096, len: 256,
+                asked: true, to: true
+            },
+            Does::Fill {
+                src: 8192, len: 256,
+                asked: false, to: true
+            },
+            Does::Fill {
+                src: 4096, len: 128,
+                asked: true, to: false
+            },
+            Does::Placed {
+                dst: 4096, src: 16384, len: 512
+            },
+            Does::Placed {
+                dst: 32768, src: 65536, len: 512
+            },
+            Does::Read {
+                from: 4096, to: 4352, asked: false
+            },
+            Does::Read {
+                from: 8192, to: 8448, asked: true
+            },
+            Does::Refresh {
+                shadow: 1, from: 4096, to: 8192
+            },
+            Does::Run,
+        ];
+
+        for a in variants {
+            for b in variants {
+                for c in variants {
+                    for d in variants {
+                        let does = [a, b, c, d];
+
+                        for by_order in [false, true] {
+                            let mut fast_behind = None;
+                            let mut slow_behind = None;
+
+                            let fast = plan_read_only(
+                                &does, by_order,
+                                &mut fast_behind
+                            );
+
+                            let slow = plan_general(
+                                &does, 2, by_order,
+                                &mut slow_behind
+                            );
+                            let mut v16_behind = None;
+                            let v16 = plan_read_only_v16(&does, by_order, &mut v16_behind);
+                            assert_eq!(v16, fast, "{does:?}");
+                            assert_eq!(v16_behind, fast_behind, "{does:?}");
+
+                            if let Some(fast) = fast {
+                                assert_eq!(
+                                    fast, slow,
+                                    "{does:?}"
+                                );
+                                assert_eq!(
+                                    fast_behind,
+                                    slow_behind,
+                                    "{does:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v16_large_read_only_batches_match_reference() {
+        let mut seed = 0x12345678u64;
+        for count in [0, 1, 64, 1024, 8192, 25000] {
+            let mut does = Vec::new();
+            for i in 0..count {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                does.push(Does::Fill {
+                    src: 4096 + ((seed >> 32) as usize % 2048) * 64,
+                    len: 64 + i % 256,
+                    asked: i % 7 != 0,
+                    to: true,
+                });
+            }
+            for placed in [false, true] {
+                if placed {
+                    does.insert(count / 2, Does::Placed {
+                        dst: 4096, src: 1048576, len: 8192
+                    });
+                }
+                for by_order in [false, true] {
+                    let mut a = Some((123, 456));
+                    let mut b = a;
+                    assert_eq!(
+                        plan_read_only(&does, by_order, &mut a),
+                        plan_read_only_v16(&does, by_order, &mut b)
+                    );
+                    assert_eq!(a, b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_copy_uses_general_planner() {
+        let does = [
+            Does::Copy {
+                src: 4096,
+                dst: 8192,
+                len: 256,
+                asked: true
+            }
+        ];
+
+        assert!(
+            plan_read_only(
+                &does, true, &mut None
+            ).is_none()
+        );
     }
 }

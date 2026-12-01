@@ -318,11 +318,37 @@ impl<W: Work> Lane<W> {
         // Whether one of them stands for others not known yet.
         let mut folded = false;
         {
+            static FAST: OnceLock<bool> = OnceLock::new();
+
+            let fast = *FAST.get_or_init(||
+                crate::switch::on("VICTORY_CPU_QUEUE_HEAD")
+            );
+
             let state = self.lock();
-            for e in state.items.iter().take_while(|e| e.number < limit) {
+
+            for e in state.items.iter()
+                .take_while(|e| e.number < limit)
+            {
                 if !heads.iter().any(|h| h.1 == e.queue) {
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                    let ask = e.what.ask();
+                    let first = heads.is_empty();
+
+                    let direct = fast
+                        && first
+                        && ask.is_none();
+
+                    heads.push((
+                        e.number,
+                        e.queue,
+                        ask,
+                        e.what.shows()
+                    ));
+
                     folded |= e.what.folded();
+
+                    if direct {
+                        break;
+                    }
                 }
             }
         }

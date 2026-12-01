@@ -624,7 +624,28 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            let processors =
+                std::thread::available_parallelism()
+                    .map_or(2, |n| n.get());
+
+            let v15 = std::env::var_os("VICTORY_CPU_V15")
+                .is_some_and(|v| v == "1");
+
+            let count = if v15 {
+                let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok());
+
+                worker_count_for(
+                    asked,
+                    processors,
+                    crate::residency::limited_host_ram(),
+                )
+            } else {
+                worker_count(None, processors)
+            };
+
+            (count / 4).max(1)
         }
     })
 }

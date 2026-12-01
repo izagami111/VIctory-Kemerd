@@ -75,7 +75,30 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; 16] =
+    [const { Mutex::new(std::collections::VecDeque::new()) }; 16];
+
+fn retire_shards() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RETIRE_SHARDS")
+            .is_some_and(|v| v == "1")
+    })
+}
+
+fn retired_queue() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+    static NEXT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static MINE: usize =
+            NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED.len();
+    }
+    if retire_shards() {
+        &RETIRED[MINE.with(|mine| *mine)]
+    } else {
+        &RETIRED[0]
+    }
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -480,7 +503,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired_queue()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
@@ -496,7 +519,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retired_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -518,15 +541,18 @@ fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
-    drop(done);
+    let count = if retire_shards() { RETIRED.len() } else { 1 };
+    for queue in &RETIRED[..count] {
+        let done: Vec<(u64, Retired)> = {
+            let mut retired = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+            if n == 0 {
+                continue;
+            }
+            retired.drain(..n).collect()
+        };
+        drop(done);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -733,6 +759,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
+    cpu_gpu_bridge::report(frames);
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -2590,6 +2617,303 @@ fn wide_merge() -> bool {
 }
 
 /// One declared range of a copy in the card's memory, in a submission.
+
+mod cpu_gpu_bridge {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{
+        self, Receiver, SyncSender
+    };
+    use std::time::Instant;
+
+    type Range = (usize, usize);
+    type Groups = Vec<Vec<Range>>;
+
+    struct Task {
+        groups: Groups,
+        result: SyncSender<Groups>,
+    }
+
+    static STATS: [AtomicU64; 6] = [
+        const { AtomicU64::new(0) }; 6
+    ];
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+
+        *ON.get_or_init(||
+            crate::switch::on("VICTORY_BRIDGE_V3")
+        )
+    }
+
+    fn checking() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+
+        *ON.get_or_init(||
+            crate::switch::on("VICTORY_BRIDGE_CHECK")
+        )
+    }
+
+    fn minimum() -> usize {
+        static MIN: OnceLock<usize> = OnceLock::new();
+
+        *MIN.get_or_init(|| {
+            std::env::var("VICTORY_BRIDGE_MIN_RANGES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(128usize)
+                .clamp(16, 8192)
+        })
+    }
+
+    fn normalize(mut ranges: Vec<Range>) -> Vec<Range> {
+        ranges.sort_unstable();
+
+        if ranges.len() < 2 {
+            return ranges;
+        }
+
+        let mut used = 1usize;
+
+        for i in 1..ranges.len() {
+            let (from, to) = ranges[i];
+
+            if from <= ranges[used - 1].1 {
+                ranges[used - 1].1 =
+                    ranges[used - 1].1.max(to);
+            } else {
+                ranges[used] = (from, to);
+                used += 1;
+            }
+        }
+
+        ranges.truncate(used);
+        ranges
+    }
+
+    fn original(ranges: &[Range]) -> Vec<Range> {
+        let mut sorted = ranges.to_vec();
+        sorted.sort_unstable();
+
+        let mut spans: Vec<Range> = Vec::new();
+
+        for (from, to) in sorted {
+            match spans.last_mut() {
+                Some(last) if from <= last.1 => {
+                    last.1 = last.1.max(to);
+                }
+                _ => spans.push((from, to)),
+            }
+        }
+
+        spans
+    }
+
+    fn worker() -> Option<&'static SyncSender<Task>> {
+        static WORKER: OnceLock<Option<SyncSender<Task>>> =
+            OnceLock::new();
+
+        WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Task>(1);
+
+            match std::thread::Builder::new()
+                .name("victory-bridge-planner".into())
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        let began = Instant::now();
+
+                        let groups: Groups = task.groups
+                            .into_iter()
+                            .map(normalize)
+                            .collect();
+
+                        STATS[1].fetch_add(
+                            began.elapsed().as_nanos() as u64,
+                            Ordering::Relaxed
+                        );
+
+                        let _ = task.result.send(groups);
+                    }
+                })
+            {
+                Ok(_) => Some(tx),
+                Err(_) => None,
+            }
+        }).as_ref()
+    }
+
+    pub(super) struct Pending {
+        receiver: Receiver<Groups>,
+    }
+
+    pub(super) fn begin(
+        declared: &[super::Declared],
+    ) -> Option<Pending> {
+        if !enabled() {
+            return None;
+        }
+
+        let count: usize = declared.iter()
+            .map(|(_, ranges)| ranges.len())
+            .sum();
+
+        if count < minimum() {
+            return None;
+        }
+
+        let worker = worker()?;
+
+        let groups: Groups = declared.iter()
+            .map(|(_, ranges)| ranges.clone())
+            .collect();
+
+        let (tx, rx) = mpsc::sync_channel(1);
+
+        if worker.try_send(Task {
+            groups,
+            result: tx,
+        }).is_err() {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        STATS[5].fetch_add(count as u64, Ordering::Relaxed);
+
+        Some(Pending { receiver: rx })
+    }
+
+    pub(super) fn finish(
+        pending: Option<Pending>,
+        declared: &[super::Declared],
+    ) -> Groups {
+        if let Some(pending) = pending {
+            let began = Instant::now();
+
+            let received = pending.receiver.recv();
+
+            STATS[2].fetch_add(
+                began.elapsed().as_nanos() as u64,
+                Ordering::Relaxed
+            );
+
+            if let Ok(groups) = received {
+                let valid = groups.len() == declared.len()
+                    && (!checking()
+                        || groups.iter()
+                            .zip(declared.iter())
+                            .all(|(a, (_, b))| *a == original(b)));
+
+                if valid {
+                    return groups;
+                }
+
+                STATS[3].fetch_add(1, Ordering::Relaxed);
+
+                tracing::warn!(
+                    "CPU-GPU bridge mismatch; using serial planner"
+                );
+            }
+        }
+
+        if enabled() {
+            declared.iter()
+                .map(|(_, ranges)| normalize(ranges.clone()))
+                .collect()
+        } else {
+            declared.iter()
+                .map(|(_, ranges)| original(ranges))
+                .collect()
+        }
+    }
+
+    pub(super) fn report(frames: f64) {
+        if !enabled() {
+            return;
+        }
+
+        let s: [u64; 6] = std::array::from_fn(|i|
+            STATS[i].swap(0, Ordering::Relaxed)
+        );
+
+        let f = frames.max(1.0);
+
+        tracing::info!(
+            "CPU-GPU BRIDGE V3: {:.2} jobs/frame, \
+             {:.2} ms planning, {:.2} ms waiting, \
+             {} mismatches, {} queue fallbacks, \
+             {:.0} ranges/frame",
+            s[0] as f64 / f,
+            s[1] as f64 / 1e6 / f,
+            s[2] as f64 / 1e6 / f,
+            s[3],
+            s[4],
+            s[5] as f64 / f
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bridge_range_equivalence() {
+            let mut seed = 0x6d983b51u64;
+
+            for n in 0..1024usize {
+                let mut ranges = Vec::new();
+
+                for _ in 0..n {
+                    seed = seed.wrapping_mul(
+                        6364136223846793005
+                    ).wrapping_add(1);
+
+                    let from =
+                        ((seed >> 32) as usize) % 65536;
+
+                    let len =
+                        ((seed >> 16) as usize) % 4096;
+
+                    ranges.push((from, from + len));
+                }
+
+                assert_eq!(
+                    normalize(ranges.clone()),
+                    original(&ranges)
+                );
+            }
+        }
+
+        #[test]
+        fn bridge_worker_handoff() {
+            let worker = worker().expect("worker");
+
+            for _ in 0..32 {
+                let groups = vec![
+                    vec![(10, 30), (20, 40)],
+                    vec![(100, 200), (300, 400)],
+                ];
+
+                let expected: Groups = groups.iter()
+                    .map(|g| original(g))
+                    .collect();
+
+                let (tx, rx) = mpsc::sync_channel(1);
+
+                assert!(worker.send(Task {
+                    groups,
+                    result: tx,
+                }).is_ok());
+
+                assert_eq!(
+                    rx.recv().unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+}
+
 struct CardRange {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     /// As declared (title addresses), for the statistics.
@@ -3210,9 +3534,42 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
+fn join_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() < 2 {
+        return;
+    }
+
+    let mut used = 1usize;
+
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+
+        if from <= ranges[used - 1].1 {
+            ranges[used - 1].1 =
+                ranges[used - 1].1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
+        }
+    }
+
+    ranges.truncate(used);
+}
+
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    static FAST: std::sync::OnceLock<bool> =
+        std::sync::OnceLock::new();
+
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
+
+    if *FAST.get_or_init(||
+        crate::switch::on("VICTORY_RANGE_MERGE_INPLACE")
+    ) {
+        join_ranges_in_place(ranges);
+        return;
+    }
+
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for &(from, to) in ranges.iter() {
         match out.last_mut() {
@@ -4812,9 +5169,32 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+
+        let bridge_pending = cpu_gpu_bridge::begin(&declared);
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+            if cpu_gpu_bridge::enabled() {
+                let declared_keys: std::collections::HashSet<usize> =
+                    declared.iter()
+                        .map(|(s, _)| Arc::as_ptr(s) as usize)
+                        .collect();
+
+                picked.looked.iter()
+                    .filter(|l| {
+                        !declared_keys.contains(
+                            &(Arc::as_ptr(&l.0) as usize)
+                        )
+                    })
+                    .collect()
+            } else {
+                picked.looked.iter()
+                    .filter(|l| {
+                        !declared.iter().any(
+                            |(s, _)| Arc::ptr_eq(s, &l.0)
+                        )
+                    })
+                    .collect()
+            };
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4838,6 +5218,15 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+
+        let mut dirty_keys: std::collections::HashSet<usize> =
+            if cpu_gpu_bridge::enabled() {
+                dirty.iter()
+                    .map(|(s, _)| Arc::as_ptr(s) as usize)
+                    .collect()
+            } else {
+                Default::default()
+            };
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
@@ -4845,7 +5234,17 @@ impl Host {
                 Some(before)
             }) {
                 whole.push(shadow.clone());
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                let new_dirty = if cpu_gpu_bridge::enabled() {
+                    dirty_keys.insert(
+                        Arc::as_ptr(shadow) as usize
+                    )
+                } else {
+                    !dirty.iter().any(
+                        |(s, _)| Arc::ptr_eq(s, shadow)
+                    )
+                };
+
+                if new_dirty {
                     dirty.push((shadow.clone(), Vec::new()));
                 }
             }
@@ -4986,17 +5385,14 @@ impl Host {
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
+        let normalized =
+            cpu_gpu_bridge::finish(bridge_pending, &declared);
+
         let mut at = work.taken;
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
+
+        for ((shadow, _), spans) in
+            declared.iter().zip(normalized.into_iter())
+        {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
@@ -8758,6 +9154,134 @@ fn refresh_front() -> bool {
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
+fn parallel_front_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(||
+        crate::switch::on("VICTORY_PARALLEL_FRONT")
+    )
+}
+
+fn parallel_front_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(||
+        crate::switch::on("VICTORY_PARALLEL_FRONT_CHECK")
+    )
+}
+
+static PARALLEL_FRONT_STATS: [
+    std::sync::atomic::AtomicU64; 3
+] = [
+    const { std::sync::atomic::AtomicU64::new(0) }; 3
+];
+
+fn front_spans_parallel(
+    steps: &[Touch],
+) -> Vec<(usize, usize, usize)> {
+    const PARTS: usize = 4;
+
+    let mut buckets: Vec<Vec<Touch>> =
+        (0..PARTS).map(|_| Vec::new()).collect();
+
+    let mut order: ByCopy<usize> = ByCopy::default();
+
+    for (i, &step) in steps.iter().enumerate() {
+        match step {
+            Touch::Refresh(key, ..) |
+            Touch::Write(key) => {
+                order.entry(key).or_insert(i);
+
+                let part = (key >> 6) % PARTS;
+                buckets[part].push(step);
+            }
+
+            Touch::Part => {
+                for bucket in &mut buckets {
+                    bucket.push(Touch::Part);
+                }
+            }
+
+            Touch::Title | Touch::Nothing => {}
+        }
+    }
+
+    let buckets = std::sync::Arc::new(buckets);
+
+    let results = std::sync::Arc::new(
+        (0..PARTS)
+            .map(|_| Mutex::new(Vec::new()))
+            .collect::<Vec<_>>()
+    );
+
+    let jobs = buckets.clone();
+    let outputs = results.clone();
+
+    crate::shadow::wide_each(PARTS, move |i| {
+        let result = front_spans(
+            jobs[i].iter().copied()
+        );
+
+        *outputs[i].lock()
+            .unwrap_or_else(|e| e.into_inner()) = result;
+    });
+
+    let mut out = Vec::new();
+
+    for result in results.iter() {
+        out.append(
+            &mut *result.lock()
+                .unwrap_or_else(|e| e.into_inner())
+        );
+    }
+
+    out.sort_unstable_by_key(|r| {
+        order.get(&r.0).copied().unwrap_or(usize::MAX)
+    });
+
+    out
+}
+
+fn front_spans_dispatch(
+    steps: &mut Vec<Touch>,
+) -> Vec<(usize, usize, usize)> {
+    if !parallel_front_on() || steps.len() < 4096 {
+        return front_spans(steps.drain(..));
+    }
+
+    let started = std::time::Instant::now();
+
+    let mut out = front_spans_parallel(steps);
+
+    PARALLEL_FRONT_STATS[0].fetch_add(
+        1, Ordering::Relaxed
+    );
+
+    PARALLEL_FRONT_STATS[1].fetch_add(
+        started.elapsed().as_nanos() as u64,
+        Ordering::Relaxed
+    );
+
+    if parallel_front_check() {
+        let expected = front_spans(
+            steps.iter().copied()
+        );
+
+        if out != expected {
+            PARALLEL_FRONT_STATS[2].fetch_add(
+                1, Ordering::Relaxed
+            );
+
+            tracing::warn!(
+                "parallel refresh planner mismatch; using serial result"
+            );
+
+            out = expected;
+        }
+    }
+
+    steps.clear();
+    out
+}
+
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     // (Copy, from, to), in the order they come, and the part that gave it to
@@ -8801,6 +9325,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
+#[derive(Clone, Copy)]
 enum Touch {
     /// A refresh of a copy (by address), from, to.
     Refresh(usize, usize, usize),
@@ -9296,7 +9821,7 @@ impl Batch {
                     }
                 }
             }
-            let found = front_spans(self.touches.drain(..));
+            let found = front_spans_dispatch(&mut self.touches);
             (due, found)
         };
         let spans: Vec<_> = found
@@ -9315,9 +9840,18 @@ impl Batch {
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
-        const FEW: usize = 256;
+        static FEW: OnceLock<usize> = OnceLock::new();
+
+        let few = *FEW.get_or_init(|| {
+            std::env::var("VICTORY_PARALLEL_POLL_MIN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(256)
+                .clamp(16, 256)
+        });
+
         let mut spans = spans;
-        let many = spans.len() > FEW;
+        let many = spans.len() > few;
         if !many {
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !lean::polled(lean::Poll::Front, shadow, *from, *to - *from));
@@ -12542,3 +13076,48 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+
+#[cfg(test)]
+mod parallel_front_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_front_preserves_original_order() {
+        let mut seed = 0x93658b6du64;
+
+        for n in [0usize, 1, 64, 256, 4096, 16384] {
+            let mut steps = Vec::new();
+
+            for i in 0..n {
+                seed = seed.wrapping_mul(
+                    6364136223846793005
+                ).wrapping_add(1);
+
+                let key =
+                    ((seed >> 32) as usize % 127) * 64;
+
+                let from = i * 16;
+                let to = from + 128;
+
+                let touch = match seed % 11 {
+                    0 => Touch::Part,
+                    1 | 2 => Touch::Write(key),
+                    3 => Touch::Title,
+                    4 => Touch::Nothing,
+                    _ => Touch::Refresh(key, from, to),
+                };
+
+                steps.push(touch);
+            }
+
+            let original = front_spans(
+                steps.iter().copied()
+            );
+
+            let parallel = front_spans_parallel(&steps);
+
+            assert_eq!(parallel, original, "size {n}");
+        }
+    }
+}

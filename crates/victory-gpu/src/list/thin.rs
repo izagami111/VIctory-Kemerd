@@ -40,6 +40,19 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 
+fn chunk_words() -> usize {
+    static WORDS: std::sync::OnceLock<usize> =
+        std::sync::OnceLock::new();
+
+    *WORDS.get_or_init(|| {
+        std::env::var("VICTORY_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(CHUNK)
+            .clamp(512, 8192)
+    })
+}
+
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
 pub(crate) fn on() -> bool {
@@ -100,9 +113,13 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if thin_v3() {
+            self.words.reserve(args.len() + 1);
+        }
+
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= chunk_words() {
             self.hand_over();
         }
     }
@@ -125,7 +142,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= chunk_words() {
             self.hand_over();
         }
     }
@@ -135,7 +152,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = fresh_words();
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -160,6 +177,100 @@ impl Front {
 }
 
 /// Streams' memory to use again.
+fn thin_v3() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+
+    *ON.get_or_init(||
+        crate::switch::on("VICTORY_THIN_V3")
+    )
+}
+
+std::thread_local! {
+    static LOCAL_WORDS:
+        std::cell::RefCell<Vec<Vec<u64>>> =
+        const {
+            std::cell::RefCell::new(Vec::new())
+        };
+}
+
+static V3_STATS: [AtomicU64; 5] = [
+    const { AtomicU64::new(0) }; 5
+];
+
+fn fresh_words() -> Vec<u64> {
+    if thin_v3() {
+        if let Some(words) = LOCAL_WORDS.with(|local|
+            local.borrow_mut().pop()
+        ) {
+            V3_STATS[0].fetch_add(1, Relaxed);
+            return words;
+        }
+
+        let mut global = held(&WORDS);
+
+        if let Some(words) = global.pop() {
+            LOCAL_WORDS.with(|local| {
+                let mut local = local.borrow_mut();
+
+                for _ in 0..7 {
+                    match global.pop() {
+                        Some(w) => local.push(w),
+                        None => break,
+                    }
+                }
+            });
+
+            V3_STATS[1].fetch_add(1, Relaxed);
+            return words;
+        }
+
+        V3_STATS[2].fetch_add(1, Relaxed);
+
+        return Vec::with_capacity(CHUNK + 256);
+    }
+
+    held(&WORDS).pop()
+        .unwrap_or_else(||
+            Vec::with_capacity(CHUNK + 256)
+        )
+}
+
+fn recycle_words(streams: Vec<Vec<u64>>) {
+    let mut overflow = Vec::new();
+
+    LOCAL_WORDS.with(|local| {
+        let mut local = local.borrow_mut();
+
+        for mut stream in streams {
+            if stream.capacity() > 16 * CHUNK {
+                continue;
+            }
+
+            stream.clear();
+
+            if local.len() < 16 {
+                local.push(stream);
+                V3_STATS[3].fetch_add(1, Relaxed);
+            } else {
+                overflow.push(stream);
+            }
+        }
+    });
+
+    if !overflow.is_empty() {
+        let mut words = held(&WORDS);
+
+        for stream in overflow {
+            if words.len() >= 1024 {
+                break;
+            }
+
+            words.push(stream);
+            V3_STATS[4].fetch_add(1, Relaxed);
+        }
+    }
+}
+
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
@@ -278,6 +389,11 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
+    if thin_v3() {
+        recycle_words(streams);
+        return;
+    }
+
     let mut words = held(&WORDS);
     for mut s in streams {
         if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
@@ -348,6 +464,34 @@ pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
     }
+    if thin_v3() {
+        let v: [u64; 5] = std::array::from_fn(|i|
+            V3_STATS[i].swap(0, Relaxed)
+        );
+
+        tracing::info!(
+            "THIN V3: local hits {}, global hits {}, \
+             new allocations {}, local returns {}, \
+             global returns {}",
+            v[0], v[1], v[2], v[3], v[4]
+        );
+    }
+
+    if stream_v4() {
+        let v: [u64; 3] = std::array::from_fn(|i|
+            STREAM_V4_STATS[i].swap(0, Relaxed)
+        );
+
+        tracing::info!(
+            "STREAM V4: {:.0} state candidates/frame, \
+             {:.0} identical calls eliminated/frame, \
+             {:.1} chunks/frame",
+            v[0] as f64 / frames.max(1.0),
+            v[1] as f64 / frames.max(1.0),
+            v[2] as f64 / frames.max(1.0)
+        );
+    }
+
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
@@ -404,8 +548,9 @@ macro_rules! plain {
         /// Whether `op` was one of them; done on `list`.
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
+            $(const $op: u64 = Plain::$op as u64;)*
             match op {
-                $(n if n == Plain::$op as u64 => {
+                $($op => {
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
                     let _ = words;
@@ -710,9 +855,46 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
+fn stream_v4() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+
+    *ON.get_or_init(||
+        crate::switch::on("VICTORY_STREAM_V4")
+    )
+}
+
+static STREAM_V4_STATS: [AtomicU64; 3] = [
+    const { AtomicU64::new(0) }; 3
+];
+
+fn repeatable_state(op: u64) -> bool {
+    op == VIEWPORTS
+        || op == SCISSORS
+        || op == BLEND_FACTOR
+        || op == Plain::STENCIL_REF as u64
+        || op == Plain::DEPTH_BOUNDS as u64
+}
+
+fn identical_state(
+    previous: Option<(u64, &[u64])>,
+    op: u64,
+    words: &[u64],
+) -> bool {
+    repeatable_state(op)
+        && previous.is_some_and(|(old_op, old_words)|
+            old_op == op && old_words == words
+        )
+}
+
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+
+    let optimize = stream_v4();
+
+    let mut previous: Option<(u64, &[u64])> = None;
+    let mut candidates = 0u64;
+    let mut eliminated = 0u64;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -721,6 +903,24 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
+
+        if optimize {
+            if skip {
+                previous = None;
+            } else if repeatable_state(op) {
+                candidates += 1;
+
+                if identical_state(previous, op, w) {
+                    eliminated += 1;
+                    continue;
+                }
+
+                previous = Some((op, w));
+            } else {
+                previous = None;
+            }
+        }
+
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -821,6 +1021,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
+    if optimize {
+        STREAM_V4_STATS[0].fetch_add(candidates, Relaxed);
+        STREAM_V4_STATS[1].fetch_add(eliminated, Relaxed);
+        STREAM_V4_STATS[2].fetch_add(1, Relaxed);
+    }
+
     (calls, closed)
 }
 
@@ -987,5 +1193,154 @@ mod tests {
         slot[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+}
+
+
+#[cfg(test)]
+mod thin_v3_tests {
+    use super::*;
+
+    #[test]
+    fn recycled_streams_are_empty() {
+        let mut streams = Vec::new();
+
+        for i in 0..32u64 {
+            let mut stream =
+                Vec::with_capacity(CHUNK + 256);
+
+            stream.extend_from_slice(&[
+                i, i + 1, i + 2
+            ]);
+
+            streams.push(stream);
+        }
+
+        recycle_words(streams);
+
+        LOCAL_WORDS.with(|local| {
+            let local = local.borrow();
+
+            assert!(local.len() <= 16);
+
+            for stream in local.iter() {
+                assert!(stream.is_empty());
+                assert!(stream.capacity() >= CHUNK);
+            }
+        });
+    }
+
+    #[test]
+    fn oversized_streams_are_not_cached() {
+        LOCAL_WORDS.with(|local|
+            local.borrow_mut().clear()
+        );
+
+        let oversized =
+            Vec::with_capacity(32 * CHUNK);
+
+        recycle_words(vec![oversized]);
+
+        LOCAL_WORDS.with(|local| {
+            assert!(local.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn fresh_stream_can_hold_commands() {
+        let mut words = fresh_words();
+
+        assert!(words.is_empty());
+
+        words.extend_from_slice(&[
+            1, 2, 3, 4, 5
+        ]);
+
+        assert_eq!(words.len(), 5);
+
+        recycle_words(vec![words]);
+
+        let words = fresh_words();
+
+        assert!(words.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod stream_v4_tests {
+    use super::*;
+
+    #[test]
+    fn identical_fixed_state_is_recognized() {
+        for op in [
+            VIEWPORTS,
+            SCISSORS,
+            BLEND_FACTOR,
+            Plain::STENCIL_REF as u64,
+            Plain::DEPTH_BOUNDS as u64,
+        ] {
+            let words = [1u64, 2, 3, 4];
+
+            assert!(identical_state(
+                Some((op, &words)), op, &words
+            ));
+
+            assert!(!identical_state(
+                Some((op, &words)), op, &[1, 2, 3, 5]
+            ));
+
+            assert!(!identical_state(
+                None, op, &words
+            ));
+        }
+    }
+
+    #[test]
+    fn execution_commands_are_never_eliminated() {
+        for op in [
+            RESET,
+            CLOSE,
+            UPLOAD,
+            EXTERNAL,
+            BARRIER,
+            BARRIER_GROUPS,
+            TARGETS,
+            Plain::DRAW as u64,
+            Plain::DRAW_INDEXED as u64,
+            Plain::DISPATCH as u64,
+            Plain::EXECUTE_INDIRECT as u64,
+            Plain::COPY_BUFFER as u64,
+            Plain::WAIT_VALUE as u64,
+        ] {
+            let words = [1u64, 2, 3];
+
+            assert!(!identical_state(
+                Some((op, &words)), op, &words
+            ));
+        }
+    }
+
+    #[test]
+    fn different_state_commands_are_not_equal() {
+        let words = [1u64, 2, 3];
+
+        assert!(!identical_state(
+            Some((VIEWPORTS, &words)),
+            SCISSORS,
+            &words
+        ));
+    }
+
+    #[test]
+    fn floating_point_arguments_remain_bit_exact() {
+        let positive_zero = [0.0f32.to_bits() as u64];
+        let negative_zero = [(-0.0f32).to_bits() as u64];
+
+        assert!(!identical_state(
+            Some((BLEND_FACTOR, &positive_zero)),
+            BLEND_FACTOR,
+            &negative_zero
+        ));
     }
 }
